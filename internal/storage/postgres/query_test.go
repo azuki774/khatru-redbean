@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/azuki774/khatru-redbean/internal/nostr"
@@ -19,7 +20,8 @@ func testBackend() *PostgresBackend {
 
 // NIP-01 filters may carry any int64 in since/until, but the created_at and
 // kind columns are int4: an out-of-range bind value used to fail the whole
-// query. The builder must clamp instead of passing the raw value to Postgres.
+// query. The builder clamps since/until (ordering comparisons) and drops
+// out-of-range kinds from the IN list (equality matches must not shift).
 func TestQueryEventsSqlClampsTimestampsToInt4(t *testing.T) {
 	maxInt32 := int64(math.MaxInt32)
 	minInt32 := int64(math.MinInt32)
@@ -31,59 +33,76 @@ func TestQueryEventsSqlClampsTimestampsToInt4(t *testing.T) {
 		wantSince any
 		wantUntil any
 		wantKinds []any
+		wantFalse bool // all kinds dropped: query must match nothing
 	}{
 		{
 			name:      "since at int64 max is clamped to int4 max",
 			filter:    nostr.Filter{Kinds: []int{1}, Since: (*nostr.Timestamp)(&[]int64{math.MaxInt64}[0])},
+			wantKinds: []any{int32(1)},
 			wantSince: int32(maxInt32),
 		},
 		{
 			name:      "since at int64 min is clamped to int4 min",
 			filter:    nostr.Filter{Kinds: []int{1}, Since: (*nostr.Timestamp)(&[]int64{math.MinInt64}[0])},
+			wantKinds: []any{int32(1)},
 			wantSince: int32(minInt32),
 		},
 		{
 			name:      "until at int64 max is clamped to int4 max",
 			filter:    nostr.Filter{Kinds: []int{1}, Until: (*nostr.Timestamp)(&[]int64{math.MaxInt64}[0])},
+			wantKinds: []any{int32(1)},
 			wantUntil: int32(maxInt32),
 		},
 		{
 			name:      "until at int64 min is clamped to int4 min",
 			filter:    nostr.Filter{Kinds: []int{1}, Until: (*nostr.Timestamp)(&[]int64{math.MinInt64}[0])},
+			wantKinds: []any{int32(1)},
 			wantUntil: int32(minInt32),
 		},
 		{
 			name:      "in-range since is kept",
 			filter:    nostr.Filter{Kinds: []int{1}, Since: (*nostr.Timestamp)(&now)},
+			wantKinds: []any{int32(1)},
 			wantSince: int32(now),
 		},
 		{
-			name:      "kind beyond int4 is clamped",
+			name:      "kind beyond int4 is excluded from the IN list",
 			filter:    nostr.Filter{Kinds: []int{1, 3000000000}},
-			wantKinds: []any{int32(1), int32(maxInt32)},
+			wantKinds: []any{int32(1)},
+		},
+		{
+			name:      "negative kind beyond int4 is excluded",
+			filter:    nostr.Filter{Kinds: []int{1, math.MinInt32 - 1}},
+			wantKinds: []any{int32(1)},
+		},
+		{
+			name:      "all kinds beyond int4 match nothing",
+			filter:    nostr.Filter{Kinds: []int{math.MaxInt32 + 1, math.MinInt32 - 1}, Since: (*nostr.Timestamp)(&now)},
+			wantSince: int32(now),
+			wantFalse: true,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, params, err := testBackend().queryEventsSql(tt.filter, false)
+			query, params, err := testBackend().queryEventsSql(tt.filter, false)
 			if err != nil {
 				t.Fatalf("queryEventsSql() error = %v", err)
 			}
+			if tt.wantFalse && !strings.Contains(query, " WHERE false") {
+				t.Errorf("query = %q, want a false condition for dropped kinds", query)
+			}
 
-			// kinds params come first, then since, then until, then limit
+			// bound kind params come first, then since, then until, then limit
 			paramIndex := 0
 			if tt.wantKinds != nil {
-				if len(tt.wantKinds) != len(tt.filter.Kinds) {
-					t.Fatalf("wantKinds = %v, filter has %d kinds", tt.wantKinds, len(tt.filter.Kinds))
-				}
 				for i, want := range tt.wantKinds {
 					if got := params[paramIndex+i]; got != want {
 						t.Errorf("kind param %d = %v (%T), want %v", i, got, got, want)
 					}
 				}
+				paramIndex += len(tt.wantKinds)
 			}
-			paramIndex += len(tt.filter.Kinds)
 			if tt.wantSince != nil {
 				if got := params[paramIndex]; got != tt.wantSince {
 					t.Errorf("since param = %v (%T), want %v", got, got, tt.wantSince)

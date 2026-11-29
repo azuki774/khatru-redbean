@@ -120,10 +120,24 @@ func (b *PostgresBackend) queryEventsSql(filter nostr.Filter, doCount bool) (str
 			return "", nil, ErrTooManyKinds
 		}
 
+		// kind IN (...) is an equality match, so unlike since/until an
+		// out-of-range value must not be clamped (that would match a stored
+		// row at the boundary). A kind outside int4 can never match a stored
+		// row anyway, so drop it from the list.
+		kinds := make([]int, 0, len(filter.Kinds))
 		for _, v := range filter.Kinds {
-			params = append(params, clampToInt4(int64(v)))
+			if int64(v) >= math.MinInt32 && int64(v) <= math.MaxInt32 {
+				kinds = append(kinds, v)
+			}
 		}
-		conditions = append(conditions, `kind IN (`+makePlaceHolders(len(filter.Kinds))+`)`)
+		if len(kinds) == 0 {
+			conditions = append(conditions, `false`)
+		} else {
+			for _, v := range kinds {
+				params = append(params, int32(v))
+			}
+			conditions = append(conditions, `kind IN (`+makePlaceHolders(len(kinds))+`)`)
+		}
 	}
 
 	totalTags := 0
