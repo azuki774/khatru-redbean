@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/azuki774/khatru-redbean/internal/nostr"
@@ -63,6 +64,20 @@ func makePlaceHolders(n int) string {
 	return strings.TrimRight(strings.Repeat("?,", n), ",")
 }
 
+// clampToInt4 constrains a client-provided filter number to the range of the
+// PostgreSQL integer (int4) columns the value is compared against
+// (event.created_at, event.kind).
+func clampToInt4(v int64) int32 {
+	switch {
+	case v > math.MaxInt32:
+		return math.MaxInt32
+	case v < math.MinInt32:
+		return math.MinInt32
+	default:
+		return int32(v)
+	}
+}
+
 var (
 	ErrTooManyIDs       = errors.New("too many ids")
 	ErrTooManyAuthors   = errors.New("too many authors")
@@ -105,10 +120,24 @@ func (b *PostgresBackend) queryEventsSql(filter nostr.Filter, doCount bool) (str
 			return "", nil, ErrTooManyKinds
 		}
 
+		// kind IN (...) is an equality match, so unlike since/until an
+		// out-of-range value must not be clamped (that would match a stored
+		// row at the boundary). A kind outside int4 can never match a stored
+		// row anyway, so drop it from the list.
+		kinds := make([]int, 0, len(filter.Kinds))
 		for _, v := range filter.Kinds {
-			params = append(params, v)
+			if int64(v) >= math.MinInt32 && int64(v) <= math.MaxInt32 {
+				kinds = append(kinds, v)
+			}
 		}
-		conditions = append(conditions, `kind IN (`+makePlaceHolders(len(filter.Kinds))+`)`)
+		if len(kinds) == 0 {
+			conditions = append(conditions, `false`)
+		} else {
+			for _, v := range kinds {
+				params = append(params, int32(v))
+			}
+			conditions = append(conditions, `kind IN (`+makePlaceHolders(len(kinds))+`)`)
+		}
 	}
 
 	totalTags := 0
@@ -132,13 +161,18 @@ func (b *PostgresBackend) queryEventsSql(filter nostr.Filter, doCount bool) (str
 		conditions = append(conditions, `tagvalues && ARRAY[`+makePlaceHolders(len(values))+`]`)
 	}
 
+	// NIP-01 allows any int64 in since/until, but the created_at and kind
+	// columns are PostgreSQL integer (int4): binding an out-of-range int64
+	// fails the whole query, so clamp the bound value into the column range
+	// instead. Clamping preserves the comparison direction: a since beyond
+	// int4 max stays "no newer events", an until beyond it stays unbounded.
 	if filter.Since != nil {
 		conditions = append(conditions, `created_at >= ?`)
-		params = append(params, filter.Since)
+		params = append(params, clampToInt4(int64(*filter.Since)))
 	}
 	if filter.Until != nil {
 		conditions = append(conditions, `created_at <= ?`)
-		params = append(params, filter.Until)
+		params = append(params, clampToInt4(int64(*filter.Until)))
 	}
 	if filter.Search != "" {
 		config := b.FullTextSearchConfig

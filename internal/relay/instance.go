@@ -42,13 +42,8 @@ func (i *instance) Start(ctx context.Context) error {
 		return err
 	}
 
-	databaseFailures := make(chan databaseFailure, 1)
-	telemetry.onDatabaseError = func(operation string, err error) {
-		select {
-		case databaseFailures <- databaseFailure{operation: operation, err: err}:
-		default:
-		}
-	}
+	// クエリエラーは telemetry が span/metric に記録し、個々のリクエストだけが
+	// 失敗する（NOTICE 応答）。プロセスを終了させないため、ここでは待機しない。
 
 	// set up some basic properties (will be returned on the NIP-11 endpoint)
 	relay.Info = i.Info
@@ -78,6 +73,7 @@ func (i *instance) Start(ctx context.Context) error {
 
 		// define your own policies
 		// TODO: NIP-13 (Proof of Work)
+		telemetry.eventPolicy("validate_int4_range", validateInt4Range),
 		telemetry.eventPolicy("prevent_large_tags", policies.PreventLargeTags(100)),
 		telemetry.eventPolicy("restrict_country", i.RestrictCountry), // 特定の国のみにフィルタリングする
 	)
@@ -118,15 +114,11 @@ func (i *instance) Start(ctx context.Context) error {
 		}
 	}()
 
-	// シグナル、DBアクセス失敗、サーバーエラーを待機
+	// シグナル、サーバーエラーを待機
 	select {
 	case <-sigCtx.Done():
 		zap.S().Info("shutting down gracefully...")
 		shutdownServer(server)
-	case failure := <-databaseFailures:
-		zap.S().Errorw("database access failed", "operation", failure.operation, "error", failure.err)
-		shutdownServer(server)
-		return fmt.Errorf("database access failed during %s: %w", failure.operation, failure.err)
 	case err := <-serverErr:
 		zap.S().Errorw("server error", "error", err)
 		return err

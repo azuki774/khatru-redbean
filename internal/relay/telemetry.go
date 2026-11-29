@@ -50,8 +50,6 @@ type relayTelemetry struct {
 	rejectedConnections metric.Int64Counter
 
 	connectionStarts sync.Map
-
-	onDatabaseError func(operation string, err error)
 }
 
 func newRelayTelemetry() (*relayTelemetry, error) {
@@ -522,10 +520,6 @@ func (t *relayTelemetry) finishDatabaseWithAttributes(ctx context.Context, span 
 
 	t.databaseOps.Add(ctx, 1, metric.WithAttributes(metricAttributes...))
 	t.databaseDuration.Record(ctx, time.Since(started).Seconds(), metric.WithAttributes(metricAttributes...))
-
-	if t.onDatabaseError != nil && isDatabaseFailure(ctx, err) {
-		t.onDatabaseError(operation, err)
-	}
 }
 
 // normalizeWriteOutcome keeps only the storage outcomes with defined semantics
