@@ -2,6 +2,7 @@ package relay
 
 import (
 	"context"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +13,37 @@ import (
 	"github.com/azuki774/khatru-redbean/internal/relay/engine"
 	"github.com/coder/websocket"
 )
+
+func TestValidateInt4Range(t *testing.T) {
+	now := nostr.Now()
+	tests := []struct {
+		name      string
+		createdAt nostr.Timestamp
+		kind      int
+		want      bool
+		wantMsg   string
+	}{
+		{name: "in range", createdAt: now, kind: 1, want: false},
+		{name: "int4 max boundary allowed", createdAt: nostr.Timestamp(math.MaxInt32), kind: math.MaxInt32, want: false},
+		{name: "int4 min boundary allowed", createdAt: nostr.Timestamp(math.MinInt32), kind: math.MinInt32, want: false},
+		{name: "created_at above int4 max", createdAt: nostr.Timestamp(math.MaxInt32 + 1), kind: 1, want: true, wantMsg: "invalid: created_at is out of range"},
+		{name: "created_at below int4 min", createdAt: nostr.Timestamp(math.MinInt32 - 1), kind: 1, want: true, wantMsg: "invalid: created_at is out of range"},
+		{name: "kind above int4 max", createdAt: now, kind: math.MaxInt32 + 1, want: true, wantMsg: "invalid: kind is out of range"},
+		{name: "kind below int4 min", createdAt: now, kind: math.MinInt32 - 1, want: true, wantMsg: "invalid: kind is out of range"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reject, msg := validateInt4Range(context.Background(), &nostr.Event{CreatedAt: tt.createdAt, Kind: tt.kind})
+			if reject != tt.want {
+				t.Errorf("validateInt4Range(created_at=%d, kind=%d) reject = %v, want %v", tt.createdAt, tt.kind, reject, tt.want)
+			}
+			if msg != tt.wantMsg {
+				t.Errorf("validateInt4Range(created_at=%d, kind=%d) msg = %q, want %q", tt.createdAt, tt.kind, msg, tt.wantMsg)
+			}
+		})
+	}
+}
 
 func connectionContext(t *testing.T, country string) context.Context {
 	t.Helper()

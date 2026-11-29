@@ -73,6 +73,7 @@ func (i *instance) Start(ctx context.Context) error {
 
 		// define your own policies
 		// TODO: NIP-13 (Proof of Work)
+		telemetry.eventPolicy("validate_int4_range", validateInt4Range),
 		telemetry.eventPolicy("prevent_large_tags", policies.PreventLargeTags(100)),
 		telemetry.eventPolicy("restrict_country", i.RestrictCountry), // 特定の国のみにフィルタリングする
 	)
