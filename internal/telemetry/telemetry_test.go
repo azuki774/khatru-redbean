@@ -3,13 +3,20 @@ package telemetry
 import (
 	"compress/gzip"
 	"context"
+	"encoding/pem"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/go-logr/stdr"
+	"go.opentelemetry.io/otel"
 	collectormetric "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	collectortrace "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	resourcepb "go.opentelemetry.io/proto/otlp/resource/v1"
@@ -96,6 +103,280 @@ func TestGeneratedInstanceIDIsSharedAndDistinctPerProvider(t *testing.T) {
 	}
 }
 
+func TestEndpointURL(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "default", raw: "", want: defaultEndpoint},
+		{name: "scheme-less host:port", raw: "localhost:4318", want: "http://localhost:4318"},
+		{name: "explicit http", raw: "http://localhost:4318", want: "http://localhost:4318"},
+		{name: "explicit https", raw: "https://collector.example.com:4318", want: "https://collector.example.com:4318"},
+		{name: "base path", raw: "https://collector.example.com:4318/base", want: "https://collector.example.com:4318/base"},
+		{name: "encoded base path", raw: "https://collector.example.com:4318/a%2Fb", want: "https://collector.example.com:4318/a%2Fb"},
+		{name: "hostname scheme-less", raw: "collector.example.com:4318", want: "http://collector.example.com:4318"},
+		{name: "trimmed", raw: "  http://collector.example.com:4318  ", want: "http://collector.example.com:4318"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			u, err := endpointURL(tt.raw)
+			if err != nil {
+				t.Fatalf("endpointURL(%q) error = %v", tt.raw, err)
+			}
+			if got := u.String(); got != tt.want {
+				t.Errorf("endpointURL(%q) = %q, want %q", tt.raw, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestEndpointURLRejectsInvalid(t *testing.T) {
+	for _, raw := range []string{
+		"ftp://collector.example.com:4318",
+		"http://",
+		"://bad",
+		"http:/host:4318",
+		"https:/collector:4318",
+	} {
+		if _, err := endpointURL(raw); err == nil {
+			t.Errorf("endpointURL(%q) error = nil, want error", raw)
+		}
+	}
+}
+
+func TestSignalURL(t *testing.T) {
+	tests := []struct {
+		name   string
+		base   string
+		signal string
+		want   string
+	}{
+		{name: "root", base: "http://localhost:4318", signal: tracesPath, want: "http://localhost:4318/v1/traces"},
+		{name: "trailing slash", base: "http://localhost:4318/", signal: tracesPath, want: "http://localhost:4318/v1/traces"},
+		{name: "base path", base: "https://collector.example.com:4318/base", signal: metricsPath, want: "https://collector.example.com:4318/base/v1/metrics"},
+		{name: "base path trailing slash", base: "https://collector.example.com:4318/base/", signal: metricsPath, want: "https://collector.example.com:4318/base/v1/metrics"},
+		{name: "encoded base path traces", base: "https://collector.example.com:4318/a%2Fb", signal: tracesPath, want: "https://collector.example.com:4318/a%2Fb/v1/traces"},
+		{name: "encoded base path metrics", base: "https://collector.example.com:4318/a%2Fb", signal: metricsPath, want: "https://collector.example.com:4318/a%2Fb/v1/metrics"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			u, err := endpointURL(tt.base)
+			if err != nil {
+				t.Fatalf("endpointURL(%q) error = %v", tt.base, err)
+			}
+			if got := signalURL(u, tt.signal); got != tt.want {
+				t.Errorf("signalURL(%q, %q) = %q, want %q", tt.base, tt.signal, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestProviderExportEndpointSchemes(t *testing.T) {
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "")
+	t.Setenv("OTEL_SERVICE_NAME", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+
+	tests := []struct {
+		name     string
+		useTLS   bool
+		endpoint func(*httptest.Server) string
+	}{
+		{
+			name:     "scheme-less host:port",
+			endpoint: func(s *httptest.Server) string { return s.Listener.Addr().String() },
+		},
+		{
+			name:     "explicit http URL",
+			endpoint: func(s *httptest.Server) string { return "http://" + s.Listener.Addr().String() },
+		},
+		{
+			name:     "explicit https URL",
+			useTLS:   true,
+			endpoint: func(s *httptest.Server) string { return s.URL },
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server, capture := newOTLPCaptureServer(t, tt.useTLS)
+			if tt.useTLS {
+				t.Setenv("OTEL_EXPORTER_OTLP_CERTIFICATE", writeServerCertificate(t, server))
+			} else {
+				t.Setenv("OTEL_EXPORTER_OTLP_CERTIFICATE", "")
+			}
+
+			provider, err := newProvider(context.Background(), tt.endpoint(server), "test-only")
+			if err != nil {
+				t.Fatalf("newProvider() error = %v", err)
+			}
+			exportSpanAndMetric(t, provider)
+
+			if got := traceResource(t, capture)["service.name"]; got != serviceName {
+				t.Errorf("trace resource service.name = %q, want %q", got, serviceName)
+			}
+			if got := metricResource(t, capture)["service.name"]; got != serviceName {
+				t.Errorf("metric resource service.name = %q, want %q", got, serviceName)
+			}
+		})
+	}
+}
+
+func TestNewProviderReadsEndpointEnv(t *testing.T) {
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "")
+	t.Setenv("OTEL_SERVICE_NAME", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_CERTIFICATE", "")
+
+	tests := []struct {
+		name string
+		env  func(*httptest.Server) string
+	}{
+		{
+			name: "scheme-less host:port",
+			env:  func(s *httptest.Server) string { return s.Listener.Addr().String() },
+		},
+		{
+			name: "explicit http URL",
+			env:  func(s *httptest.Server) string { return "http://" + s.Listener.Addr().String() },
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server, capture := newOTLPCapture(t)
+			t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", tt.env(server))
+
+			provider, err := NewProvider(context.Background(), "test-only")
+			if err != nil {
+				t.Fatalf("NewProvider() error = %v", err)
+			}
+			exportSpanAndMetric(t, provider)
+
+			if got := traceResource(t, capture)["service.name"]; got != serviceName {
+				t.Errorf("trace resource service.name = %q, want %q", got, serviceName)
+			}
+			if got := metricResource(t, capture)["service.name"]; got != serviceName {
+				t.Errorf("metric resource service.name = %q, want %q", got, serviceName)
+			}
+		})
+	}
+}
+
+func TestWithNormalizedEndpointEnv(t *testing.T) {
+	u, err := endpointURL("http://collector.example.com:4318")
+	if err != nil {
+		t.Fatalf("endpointURL() error = %v", err)
+	}
+
+	t.Run("serializes and restores", func(t *testing.T) {
+		const raw = "localhost:4318"
+		t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", raw)
+
+		var during string
+		err := withNormalizedEndpointEnv(u, func() error {
+			during = os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+			if endpointEnvMu.TryLock() {
+				endpointEnvMu.Unlock()
+				t.Error("endpoint environment mutex was not held during callback")
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("withNormalizedEndpointEnv() error = %v", err)
+		}
+		if during != u.String() {
+			t.Errorf("OTEL_EXPORTER_OTLP_ENDPOINT during callback = %q, want %q", during, u.String())
+		}
+		if got := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"); got != raw {
+			t.Errorf("OTEL_EXPORTER_OTLP_ENDPOINT after callback = %q, want %q", got, raw)
+		}
+	})
+
+	t.Run("keeps newer external write", func(t *testing.T) {
+		const (
+			raw   = "localhost:4318"
+			newer = "http://newer.example:4318"
+		)
+		t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", raw)
+
+		err := withNormalizedEndpointEnv(u, func() error {
+			return os.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", newer)
+		})
+		if err != nil {
+			t.Fatalf("withNormalizedEndpointEnv() error = %v", err)
+		}
+		if got := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"); got != newer {
+			t.Errorf("OTEL_EXPORTER_OTLP_ENDPOINT after external write = %q, want %q", got, newer)
+		}
+	})
+}
+
+func TestSchemeLessEndpointDoesNotLogWarning(t *testing.T) {
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "")
+	t.Setenv("OTEL_SERVICE_NAME", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_CERTIFICATE", "")
+
+	server, capture := newOTLPCapture(t)
+	raw := server.Listener.Addr().String()
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", raw)
+
+	logs := captureOTelLogger(t)
+
+	provider, err := NewProvider(context.Background(), "test-only")
+	if err != nil {
+		t.Fatalf("NewProvider() error = %v", err)
+	}
+	if got := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"); got != raw {
+		t.Errorf("OTEL_EXPORTER_OTLP_ENDPOINT = %q after NewProvider, want %q", got, raw)
+	}
+	exportSpanAndMetric(t, provider)
+
+	if got := traceResource(t, capture)["service.name"]; got != serviceName {
+		t.Errorf("trace resource service.name = %q, want %q", got, serviceName)
+	}
+	if got := metricResource(t, capture)["service.name"]; got != serviceName {
+		t.Errorf("metric resource service.name = %q, want %q", got, serviceName)
+	}
+	if output := logs.String(); output != "" {
+		t.Errorf("OpenTelemetry logger output for scheme-less endpoint = %q, want none", output)
+	}
+}
+
+var otelLoggerMu sync.Mutex
+
+type logCapture struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (c *logCapture) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lines = append(c.lines, string(p))
+	return len(p), nil
+}
+
+func (c *logCapture) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return strings.Join(c.lines, "")
+}
+
+func captureOTelLogger(t *testing.T) *logCapture {
+	t.Helper()
+
+	otelLoggerMu.Lock()
+	capture := &logCapture{}
+	otel.SetLogger(stdr.New(log.New(capture, "", 0)))
+	t.Cleanup(func() {
+		otel.SetLogger(stdr.New(log.New(os.Stderr, "", log.LstdFlags|log.Lshortfile)))
+		otelLoggerMu.Unlock()
+	})
+	return capture
+}
+
 func mustProvider(t *testing.T, server *httptest.Server) *Provider {
 	t.Helper()
 
@@ -106,6 +387,38 @@ func mustProvider(t *testing.T, server *httptest.Server) *Provider {
 	return provider
 }
 
+func exportSpanAndMetric(t *testing.T, provider *Provider) {
+	t.Helper()
+
+	_, span := provider.TracerProvider.Tracer("test").Start(context.Background(), "test.span")
+	span.End()
+
+	counter, err := provider.MeterProvider.Meter("test").Int64Counter("test.counter")
+	if err != nil {
+		t.Fatalf("Int64Counter() error = %v", err)
+	}
+	counter.Add(context.Background(), 1)
+
+	if err := provider.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown() error = %v", err)
+	}
+}
+
+func writeServerCertificate(t *testing.T, server *httptest.Server) string {
+	t.Helper()
+
+	cert := server.Certificate()
+	if cert == nil {
+		t.Fatal("TLS server has no certificate")
+	}
+	path := filepath.Join(t.TempDir(), "server.pem")
+	data := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+	return path
+}
+
 type otlpCapture struct {
 	traces  chan []byte
 	metrics chan []byte
@@ -113,12 +426,17 @@ type otlpCapture struct {
 
 func newOTLPCapture(t *testing.T) (*httptest.Server, *otlpCapture) {
 	t.Helper()
+	return newOTLPCaptureServer(t, false)
+}
+
+func newOTLPCaptureServer(t *testing.T, useTLS bool) (*httptest.Server, *otlpCapture) {
+	t.Helper()
 
 	capture := &otlpCapture{
 		traces:  make(chan []byte, 1),
 		metrics: make(chan []byte, 1),
 	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
@@ -155,7 +473,13 @@ func newOTLPCapture(t *testing.T) (*httptest.Server, *otlpCapture) {
 			}
 		}
 		w.WriteHeader(http.StatusOK)
-	}))
+	})
+	var server *httptest.Server
+	if useTLS {
+		server = httptest.NewTLSServer(handler)
+	} else {
+		server = httptest.NewServer(handler)
+	}
 	t.Cleanup(server.Close)
 	return server, capture
 }
