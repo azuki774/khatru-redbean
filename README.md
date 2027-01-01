@@ -84,10 +84,10 @@ make clean
 | `DESCRIPTION` | ❌ | リレーの説明（NIP-11で表示） | `My Nostr Relay` |
 | `PUBKEY` | ❌ | リレー管理者の公開鍵（NIP-11で表示） | `npub1...` |
 | `CONTACT` | ❌ | リレー管理者への連絡先（NIP-11で表示） | `admin@example.com` |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | ❌ | OpenTelemetry の OTLP/HTTP endpoint | `10.254.0.10:4318` |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | ❌ | OpenTelemetry の OTLP/HTTP endpoint URL | `http://localhost:4318` |
 | `OTEL_RESOURCE_ATTRIBUTES` | ❌ | trace と metric で共有する Resource 属性（カンマ区切り） | `deployment.environment.name=production` |
 
-`OTEL_EXPORTER_OTLP_ENDPOINT` を設定しない場合、Telemetry は `10.254.0.10:4318` へ OTLP/HTTP で送信されます。通信には TLS を使用しません。
+`OTEL_EXPORTER_OTLP_ENDPOINT` は OpenTelemetry の仕様に従い、`http://` または `https://` の scheme を含む URL を設定します。設定しない場合、Telemetry は `http://localhost:4318` へ OTLP/HTTP で送信されます。`https://` の場合は TLS を使用し、`http://` と後方互換のため `http://` として扱う scheme なしの `host:port` では TLS を使用しません。endpoint にパスを含める場合はベースパスとして扱われ（パーセントエンコードも保持）、signal のパス（`/v1/traces`、`/v1/metrics`）が付加されます。
 
 `OTEL_RESOURCE_ATTRIBUTES` は trace と metric の両方で同じ Resource として送信されます。`service.name` は常に `khatru-redbean`、`service.version` はビルド時のバージョンで明示的に設定され、環境変数で上書きされません。`service.instance.id` を指定しない場合、起動するプロセス（Provider）ごとに `crypto/rand` で 128 bit の ID を生成するため、複数プロセスの Resource が区別できます。属性値はそのまま外部へ送信されるため、トークンや接続文字列などの秘密情報は指定しないでください。ホスト名やホスト ID はアプリ側では追加しません。
 
