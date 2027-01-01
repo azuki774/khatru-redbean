@@ -16,14 +16,5 @@
     "enabled": true,
     "schedule": [],
     "prCreation": "immediate"
-  },
-  "packageRules": [
-    {
-      // Automerge only GitHub Actions and reusable workflow updates.
-      // Runtime and runner version updates are not covered and stay manual.
-      "matchManagers": ["github-actions"],
-      "matchDepTypes": ["action", "workflow"],
-      "automerge": true
-    }
-  ]
+  }
 }
