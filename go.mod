@@ -7,7 +7,7 @@ require (
 	github.com/ImVexed/fasturl v0.0.0-20230304231329-4e41488060f3
 	github.com/bep/debounce v1.2.1
 	github.com/btcsuite/btcd/btcec/v2 v2.5.1
-	github.com/coder/websocket v1.8.15
+	github.com/coder/websocket v1.8.17
 	github.com/fasthttp/websocket v1.5.12
 	github.com/jmoiron/sqlx v1.4.0
 	github.com/json-iterator/go v1.1.12
